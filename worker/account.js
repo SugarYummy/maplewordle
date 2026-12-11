@@ -24,8 +24,9 @@
 //                                        -> {top: [{id, name, ap}]} (AP: the mapleWordle:ap key in each save; cached 5 min)
 //   GET  /rates                          how many accounts have each achievement -> {total, have: {<id>: n}} (total: the
 //                                        accounts with an achievements save, mapleWordle:achv; cached 5 min)
-//   GET  /maple?region=na|eu&name=IGN    a MapleStory character from Nexon's rankings -> {name, level, job, world,
-//                                        img} (404 "nouser" if it isn't ranked). Nexon doesn't let browsers ask it directly.
+//   GET  /maple?region=na|eu&name=IGN    a MapleStory character from Nexon's rankings -> {name, level, exp, job,
+//                                        world, img} (exp = EXP into the current level; 404 "nouser" if it isn't ranked,
+//                                        502 {error:'nexon', status, why} if Nexon fails). Nexon doesn't let browsers ask it directly.
 // Signed in = header "Authorization: Bearer <token>". Only a hash of each token is stored.
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -202,16 +203,27 @@ export default {
     }
 
     // (No sign-in needed: it only reads Nexon's public rankings, and the test build's pretend accounts use it too.)
+    // Nexon moved the rankings on Nov 20, 2026: the old no-auth/ranking/v2 address gives 404 for every name.
     if (path === '/maple' && request.method === 'GET') {
       const region = url.searchParams.get('region'), name = url.searchParams.get('name') || '';
       if (!['na', 'eu'].includes(region) || !IGN.test(name)) return json({ error: 'ign' }, 400);
-      const api = `https://www.nexon.com/api/maplestory/no-auth/ranking/v2/${region}?type=overall&id=legendary&reboot_index=0&page_index=1&character_name=${name}`;
-      let r;
-      try { r = await fetch(api, { headers: { 'User-Agent': 'Mozilla/5.0 (maplewordle)' }, cf: { cacheTtl: 600 } }); } catch { r = null; }
-      if (!r?.ok) return json({ error: 'nexon' }, 502);
-      const c = (await r.json().catch(() => ({}))).ranks?.find((x) => x.characterName?.toLowerCase() === name.toLowerCase());
-      if (!c) return json({ error: 'nouser' }, 404);
-      return json({ name: c.characterName, level: c.level, job: c.jobName, world: WORLDS[c.worldID] ?? '', img: c.characterImgURL });
+      const headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        'Accept': 'application/json, text/plain, */*',
+        'Referer': 'https://www.nexon.com/maplestory/',
+      };
+      let fail = null;
+      for (const board of ['0', '1']) {   // 0 = regular worlds, 1 = Heroic worlds (Kronos, Hyperion)
+        const api = `https://www.nexon.com/api/maplestory/ranking/v1/no-auth/${region}/overall?id=weekly&reboot_index=${board}&page_index=1&character_name=${encodeURIComponent(name)}`;
+        let r;
+        try { r = await fetch(api, { headers, cf: { cacheTtlByStatus: { '200-299': 600, '400-599': 0 } } }); }
+        catch (e) { fail = { status: 0, why: String(e).slice(0, 120) }; continue; }
+        if (!r.ok) { fail = { status: r.status, why: (await r.text().catch(() => '')).slice(0, 160) }; continue; }
+        const c = (await r.json().catch(() => ({}))).ranks?.find((x) => x.characterName?.toLowerCase() === name.toLowerCase());
+        if (c) return json({ name: c.characterName, level: c.level, exp: c.exp ?? null, job: c.jobName, world: WORLDS[c.worldID] ?? '', img: c.characterImgURL });
+      }
+      if (fail) return json({ error: 'nexon', ...fail }, 502);
+      return json({ error: 'nouser' }, 404);
     }
 
     // Everything below needs a signed-in device.
